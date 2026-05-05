@@ -29,7 +29,9 @@ const isStrongPassword = (password) => {
 
 // POST /api/auth/signup
 router.post('/signup', async (req, res) => {
-  const { name, email, password, registration_no, course, section, year_of_passing } = req.body;
+  const { name, email, password, registration_no, course, section, year_of_passing, username: rawUsername } = req.body;
+  // Auto-generate username from registration_no if not provided
+  const username = (rawUsername && rawUsername.trim()) ? rawUsername.trim() : registration_no.trim().toLowerCase();
 
   // Fix #4 & #16 — validate all inputs before touching the database
   if (!name || !email || !password || !registration_no) {
@@ -79,18 +81,37 @@ router.post('/signup', async (req, res) => {
     );
 
     // Create user account (unverified)
-    const hashed = await bcrypt.hash(password, 12);
-    await pool.query(
-      'INSERT INTO users (name, email, password, registration_no, course, section, year_of_passing, role, email_verified) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
-      [name.trim(), email.toLowerCase().trim(), hashed, registration_no.trim(), course, section, year_of_passing || null, 'user', false]
+    const hashedPassword = await bcrypt.hash(password, 12);
+    const userResult = await pool.query(
+      `INSERT INTO users (name, email, registration_no, course, section, password, year_of_passing, username)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id, name, email, registration_no, course, section, role`,
+      [name.trim(), email.toLowerCase().trim(), registration_no.toUpperCase().trim(), course.trim(), section.toUpperCase().trim(), hashedPassword, year_of_passing, username.trim()]
     );
 
+    const user = userResult.rows[0];
+
     res.status(201).json({
-      message: 'Account created. Please check your email for OTP verification.',
-      email: email,
-      requiresVerification: true,
+      message: 'Account created! Please check your email for the OTP to verify your account.',
+      userId: user.id,
+      email: user.email
     });
   } catch (err) {
+    // Fix #15 — catch unique constraint violations from race conditions
+    // This happens when two concurrent signups pass the initial SELECT check
+    if (err.code === '23505') { // PostgreSQL unique_violation
+      const detail = err.detail || '';
+      if (detail.includes('email')) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      if (detail.includes('registration_no')) {
+        return res.status(409).json({ error: 'An account with this registration number already exists.' });
+      }
+      if (detail.includes('username')) {
+        return res.status(409).json({ error: 'This username is already taken.' });
+      }
+      return res.status(409).json({ error: 'An account with these details already exists.' });
+    }
     console.error('Signup error:', err);
     res.status(500).json({ error: sanitizeError(err, 'Signup failed. Please try again.') });
   }
@@ -181,11 +202,12 @@ router.post('/verify-email', async (req, res) => {
     }
 
     const user = userResult.rows[0];
-    const token = jwt.sign(
-      { id: user.id, email: user.email, role: user.role },
-      process.env.JWT_SECRET,
-      { expiresIn: '1d' } // Reduced from 7d to 1 day
-    );
+      // Fix #16 — include registration_no in verify-email token to match login token payload
+      const token = jwt.sign(
+        { id: user.id, email: user.email, registration_no: user.registration_no, role: user.role },
+        process.env.JWT_SECRET,
+        { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+      );
 
     res.json({ message: 'Email verified successfully', token, user });
   } catch (err) {
